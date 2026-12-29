@@ -71,6 +71,7 @@ Scheduled runs and redirected output skip the animation automatically.
 Each run gets a dated folder in `reports/`:
 
 - `scorecard.csv`: one row per page, all metrics side by side
+  (`search_counted_at` appears when Google files a page's searches under another address)
 - `search-opportunities.csv`: queries ranking 4th to 20th, often the easiest wins
 - `events.csv`: time-bound event pages, with date, past or upcoming, views and searches
 - `search-queries.csv` and `search-pages.csv`: Search Console data

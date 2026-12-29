@@ -40,8 +40,9 @@ import urllib.request
 import venv
 import zipfile
 from datetime import date, datetime, timedelta
+from html import unescape
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 BASE = Path(__file__).resolve().parent
 TOOLS, REPORTS = BASE / "tools", BASE / "reports"
@@ -61,8 +62,18 @@ FIELDS = ["date", "site", "pages", "pages_changed", "google_from", "google_to",
           "mobile_score", "mobile_performance", "mobile_accessibility", "mobile_seo",
           "desktop_score", "desktop_performance", "desktop_accessibility", "desktop_seo",
           "geo_score", "wcag_errors", "pages_not_tested"]
+# Lighthouse's own standard conditions. Unlighthouse would otherwise test desktop pages on a
+# slow phone connection and mobile pages without a slower phone processor.
+THROTTLING = {
+    "mobile": {"rttMs": 150, "throughputKbps": 1638.4, "cpuSlowdownMultiplier": 4,
+               "requestLatencyMs": 562.5, "downloadThroughputKbps": 1474.56,
+               "uploadThroughputKbps": 675},
+    "desktop": {"rttMs": 40, "throughputKbps": 10240, "cpuSlowdownMultiplier": 1,
+                "requestLatencyMs": 0, "downloadThroughputKbps": 0, "uploadThroughputKbps": 0},
+}
 PAGE_FIELDS = ["page", "event_date", "ga_views", "search_clicks", "search_impressions", "search_ctr",
-               "search_position", "mobile_score", "mobile_performance", "mobile_seo",
+               "search_position", "search_counted_at", "mobile_score",
+               "mobile_performance", "mobile_seo",
                "desktop_score", "desktop_performance", "desktop_seo", "geo_score",
                "wcag_errors"]
 EVENT_FIELDS = ["event", "date", "status", "dates_seen", "ga_views", "search_clicks",
@@ -166,7 +177,7 @@ class Dino:
 
 
 def verdict(score):
-    """What the average mobile Lighthouse score says about the site's survival."""
+    """What the weaker of the two average performance scores says about survival."""
     for floor, words in ((90, "APEX PREDATOR. The herd parts before your site."),
                          (75, "HEALTHY HERD. A few stragglers to round up."),
                          (50, "ENDANGERED. Adapt soon."),
@@ -346,6 +357,19 @@ def ga_pages(session, prop, site, start, end):
     return [(address[k], v) for k, v in sorted(views.items(), key=lambda kv: -kv[1])]
 
 
+def canonical(url):
+    """The address a page tells Google to index, or None."""
+    try:
+        html = fetch(url).decode("utf-8", "replace")
+    except OSError:
+        return None
+    for tag in re.findall(r"<link\b[^>]*>", html, re.I):
+        href = re.search(r"""\bhref\s*=\s*["']([^"']+)""", tag, re.I)
+        if href and re.search(r"""\brel\s*=\s*["']?canonical\b""", tag, re.I):
+            return urljoin(url, unescape(href[1]))
+    return None
+
+
 def event_date(url):
     """Date of a time-bound event page ("2026-12-18", or "2026-12" for a month page), or ""."""
     m = EVENT_PATH.search(urlsplit(url).path)
@@ -476,6 +500,13 @@ def run_gsc(out, site, pages, args, row, detail):
         t[0] += r["clicks"]
         t[1] += r["impressions"]
         t[2] += r["position"] * r["impressions"]
+    for key, d in detail.items():
+        if key not in sums:  # Google files searches under the canonical address
+            target = canonical(d["page"])
+            if target and urlsplit(target).netloc == urlsplit(site).netloc and page_key(target) in sums:
+                d["search_counted_at"] = target
+                sums[key] = sums[page_key(target)]
+                print(f"    {d['page']} is indexed as {target}")
     for key, d in list(detail.items()) + list(args.events.items()):
         clicks, shown, weighted = sums.get(key, (0, 0, 0))
         d["search_clicks"], d["search_impressions"] = int(clicks), int(shown)
@@ -491,8 +522,12 @@ def run_unlighthouse(out, site, pages, args, row, detail):
     paths = ",".join(urlsplit(p).path or "/" for p in pages)
     for device in ("mobile", "desktop"):
         folder = f"unlighthouse-{device}"
+        config = out / f"{folder}.config.mjs"
+        config.write_text("export default " + json.dumps({"lighthouseOptions": {
+            "throttlingMethod": "simulate", "throttling": THROTTLING[device]}}, indent=2) + "\n",
+            encoding="utf-8")
         code = run([need("node"), script, "--site", site, f"--{device}", "--urls", paths,
-                    "--throttle", "--samples", args.samples, "--no-cache", "--reporter",
+                    "--config-file", config.name, "--samples", args.samples, "--no-cache", "--reporter",
                     "csvExpanded", "--build-static", "--output-path", folder],
                    out / "log.txt", out)
         report = out / folder / "ci-result.csv"
@@ -731,8 +766,9 @@ def main():
     for key in FIELDS[2:]:
         if row.get(key, "") != "":
             print(f"  {key:22} {row[key]}")
-    if FUN and row.get("mobile_score", "") != "":
-        print(f"\n  Survival outlook: {verdict(row['mobile_score'])}")
+    speeds = [row[k] for k in ("mobile_performance", "desktop_performance") if row.get(k, "") != ""]
+    if FUN and speeds:
+        print(f"\n  Survival outlook: {verdict(min(speeds))}")
     if FUN and any(s != "ok" for s in status.values()):
         print("\n  Something went extinct along the way. Look for FAILED in the list above.")
     print(f"\nScorecard: {out / 'scorecard.csv'}\nTrend:     {HISTORY}")
