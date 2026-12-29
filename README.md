@@ -32,17 +32,26 @@ Windows; elsewhere, use `python3` instead of `py` and install SiteOne Crawler yo
 1. Install the tools into this folder: `py serposaurus.py --setup`
 2. In Google Cloud, enable the **Google Analytics Data API** and the
    **Google Search Console API**.
-3. Create a service account with no project roles. Save its JSON key here as
-   `google-key.json`.
-4. Add the service account's email as a **Viewer** in GA4 and a **Restricted** user
-   in Search Console.
-5. Save your settings and test access, using your numeric GA4 property ID:
+3. Choose how to sign in:
+   - **As yourself:** create an OAuth client of type **Desktop app** and save its JSON
+     here as `google-login.json`. Your account needs access to the GA4 property and the
+     Search Console property.
+   - **Service account:** save its JSON key here as `google-key.json`, then add its email
+     as a **Viewer** in GA4 and a **Restricted** user in Search Console. Google sometimes
+     rejects new service accounts with "email doesn't match a Google Account"; if so, sign
+     in as yourself.
+4. Save your settings and test access, using your numeric GA4 property ID. The first
+   time you sign in as yourself, this opens your browser:
 
 ```
 py serposaurus.py --check --site https://www.example.org --ga-property 123456789
 ```
 
-`google-key.json` is a credential. Git ignores it, but also restrict who can read the folder.
+If your OAuth app is External and still in Testing, Google ends the sign-in after 7 days.
+Publish the app to keep scheduled runs working.
+
+`google-key.json`, `google-login.json` and `google-token.json` are credentials. Git ignores
+them, but also restrict who can read the folder.
 
 ## Run
 

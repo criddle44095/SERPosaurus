@@ -13,8 +13,10 @@ the wider site with SiteOne Crawler.
   py serposaurus.py --verbose                   show raw tool output
   py serposaurus.py --no-dino                   no fun allowed
 
-Needs Python 3.10+, Node.js 24 LTS and Google Chrome. Google access uses a service
-account key saved as google-key.json next to this script (read-only access is enough).
+Needs Python 3.10+, Node.js 24 LTS and Google Chrome. Google access is read-only and
+uses one of these files, saved next to this script:
+  google-login.json   OAuth desktop client; --check opens a browser to sign in as you
+  google-key.json     service account key (used only if google-login.json is absent)
 Everything stays in this folder. Only audit websites you are authorized to test.
 """
 import argparse
@@ -43,6 +45,7 @@ TOOLS, REPORTS = BASE / "tools", BASE / "reports"
 PAGES, HISTORY = BASE / "pages.txt", BASE / "history.csv"
 WINDOWS = os.name == "nt"
 SETTINGS, KEY = BASE / "settings.json", BASE / "google-key.json"
+LOGIN, TOKEN = BASE / "google-login.json", BASE / "google-token.json"
 GEO = TOOLS / "geo" / ("Scripts/geo.exe" if WINDOWS else "bin/geo")
 VENV_PYTHON = GEO.with_name("python.exe" if WINDOWS else "python")
 SITEONE_API = "https://api.github.com/repos/janreges/siteone-crawler/releases/latest"
@@ -220,7 +223,7 @@ def setup():
     if not GEO.exists():
         venv.create(TOOLS / "geo", with_pip=True)
     if run([VENV_PYTHON, "-m", "pip", "install", "-U", "geo-optimizer-skill",
-            "google-auth", "requests"], log):
+            "google-auth", "google-auth-oauthlib", "requests"], log):
         problems.append("GEO Optimizer")
 
     print("\n== SiteOne Crawler")
@@ -249,14 +252,47 @@ def setup():
     print("\nSetup finished. Next: --check to test Google access.")
 
 
-def google():
+def signed_in_user(interactive):
+    """The user's own Google sign-in, saved after the first time.
+
+    Only --check may open a browser, so a scheduled run can never hang on a sign-in page.
+    """
+    from google.auth.exceptions import RefreshError
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    creds = None
+    if TOKEN.exists():
+        creds = Credentials.from_authorized_user_file(str(TOKEN), SCOPES)
+        if not creds.valid:
+            try:
+                creds.refresh(Request())
+            except RefreshError:
+                creds = None
+    if not creds:
+        if not interactive:
+            raise RuntimeError("Google sign-in is missing or expired, run --check to sign in")
+        try:
+            from google_auth_oauthlib.flow import InstalledAppFlow
+        except ImportError:
+            raise RuntimeError("the sign-in library is missing, run --setup again")
+        print("Opening your browser to sign in to Google...", flush=True)
+        creds = InstalledAppFlow.from_client_secrets_file(str(LOGIN), SCOPES).run_local_server(
+            port=0, timeout_seconds=300)
+    TOKEN.touch(mode=0o600)
+    TOKEN.write_text(creds.to_json(), encoding="utf-8")
+    return creds
+
+
+def google(interactive=False):
     """Signed-in, read-only session for GA4 and Search Console."""
     from google.auth.transport.requests import AuthorizedSession
     from google.oauth2 import service_account
-    if not KEY.exists():
-        raise RuntimeError(f"no Google key file at {KEY}")
-    return AuthorizedSession(service_account.Credentials.from_service_account_file(
-        str(KEY), scopes=SCOPES))
+    if LOGIN.exists():
+        return AuthorizedSession(signed_in_user(interactive))
+    if KEY.exists():
+        return AuthorizedSession(service_account.Credentials.from_service_account_file(
+            str(KEY), scopes=SCOPES))
+    raise RuntimeError(f"no {LOGIN.name} or {KEY.name} in {BASE}")
 
 
 def ask(session, url, body=None):
@@ -514,10 +550,11 @@ def add_history(row):
 def check(args, prop, site):
     ok = True
     try:
-        session = google()
+        session = google(interactive=True)
     except Exception as e:
         sys.exit(f"Google sign-in: FAILED: {e}")
-    print(f"Signing in as:  {session.credentials.service_account_email}")
+    who = getattr(session.credentials, "service_account_email", "your Google account")
+    print(f"Signed in with: {who}")
     try:
         if not prop:
             raise RuntimeError("add --ga-property followed by the numeric property ID")

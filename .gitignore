@@ -1,5 +1,8 @@
 # Credentials: never commit
 google-key.json
+google-login.json
+google-token.json
+client_secret*.json
 *.pem
 *.key
 
