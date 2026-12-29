@@ -32,14 +32,13 @@ Windows; elsewhere, use `python3` instead of `py` and install SiteOne Crawler yo
 1. Install the tools into this folder: `py serposaurus.py --setup`
 2. In Google Cloud, enable the **Google Analytics Data API** and the
    **Google Search Console API**.
-3. Choose how to sign in:
-   - **As yourself:** create an OAuth client of type **Desktop app** and save its JSON
-     here as `google-login.json`. Your account needs access to the GA4 property and the
-     Search Console property.
+3. Set up sign-in with one or both of these. With both, GA4 uses the key and Search
+   Console uses your own sign-in; with one, it is used for both.
    - **Service account:** save its JSON key here as `google-key.json`, then add its email
-     as a **Viewer** in GA4 and a **Restricted** user in Search Console. Google sometimes
-     rejects new service accounts with "email doesn't match a Google Account"; if so, sign
-     in as yourself.
+     as a **Viewer** in GA4 and, if it is your only sign-in, a **Restricted** user in
+     Search Console.
+   - **As yourself:** create an OAuth client of type **Desktop app** and save its JSON
+     here as `google-login.json`. Enable the APIs in that client's project too.
 4. Save your settings and test access, using your numeric GA4 property ID. The first
    time you sign in as yourself, this opens your browser:
 

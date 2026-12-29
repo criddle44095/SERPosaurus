@@ -14,9 +14,11 @@ the wider site with SiteOne Crawler.
   py serposaurus.py --no-dino                   no fun allowed
 
 Needs Python 3.10+, Node.js 24 LTS and Google Chrome. Google access is read-only and
-uses one of these files, saved next to this script:
-  google-login.json   OAuth desktop client; --check opens a browser to sign in as you
-  google-key.json     service account key (used only if google-login.json is absent)
+uses one or both of these files, saved next to this script:
+  google-key.json     service account key, preferred for GA4
+  google-login.json   OAuth desktop client, preferred for Search Console; --check
+                      opens a browser to sign in as you
+With only one file, it is used for both.
 Everything stays in this folder. Only audit websites you are authorized to test.
 """
 import argparse
@@ -283,16 +285,24 @@ def signed_in_user(interactive):
     return creds
 
 
-def google(interactive=False):
-    """Signed-in, read-only session for GA4 and Search Console."""
+def google(service, interactive=False):
+    """Signed-in, read-only session for "ga4" or "gsc".
+
+    GA4 prefers the service account key and Search Console the user's own sign-in, because
+    Search Console often refuses to add service accounts. Either file alone serves both.
+    """
     from google.auth.transport.requests import AuthorizedSession
     from google.oauth2 import service_account
-    if LOGIN.exists():
-        return AuthorizedSession(signed_in_user(interactive))
-    if KEY.exists():
+    if not KEY.exists() and not LOGIN.exists():
+        raise RuntimeError(f"no {KEY.name} or {LOGIN.name} in {BASE}")
+    if KEY.exists() and (service == "ga4" or not LOGIN.exists()):
         return AuthorizedSession(service_account.Credentials.from_service_account_file(
             str(KEY), scopes=SCOPES))
-    raise RuntimeError(f"no {LOGIN.name} or {KEY.name} in {BASE}")
+    return AuthorizedSession(signed_in_user(interactive))
+
+
+def who(session):
+    return getattr(session.credentials, "service_account_email", "your Google account")
 
 
 def ask(session, url, body=None):
@@ -402,11 +412,12 @@ def save_csv(path, header, rows):
 
 
 def run_gsc(out, site, pages, args, row, detail):
-    prop = gsc_property(args.session, site)
+    session = google("gsc")
+    prop = gsc_property(session, site)
     print(f"    Property {prop}, {args.start} to {args.end}")
 
     def get(*dims):
-        return gsc_query(args.session, prop, site, args.start, args.end, list(dims))
+        return gsc_query(session, prop, site, args.start, args.end, list(dims))
 
     def nums(r):
         return [int(r["clicks"]), int(r["impressions"]), round(r["ctr"] * 100, 2),
@@ -550,27 +561,26 @@ def add_history(row):
 def check(args, prop, site):
     ok = True
     try:
-        session = google(interactive=True)
-    except Exception as e:
-        sys.exit(f"Google sign-in: FAILED: {e}")
-    who = getattr(session.credentials, "service_account_email", "your Google account")
-    print(f"Signed in with: {who}")
-    try:
+        session = google("ga4", interactive=True)
+        print(f"GA4 signs in with {who(session)}")
         if not prop:
             raise RuntimeError("add --ga-property followed by the numeric property ID")
         found = ga_pages(session, prop, site, args.start, args.end)
-        print(f"GA4:            ok, {len(found)} pages. Most viewed:")
+        if not found:
+            raise RuntimeError(f"property {prop} has no page views for {urlsplit(site).netloc}")
+        print(f"  GA4: ok, property {prop}, {len(found)} pages. Most viewed:")
         for url, views in found[:5]:
-            print(f"                {views:>8}  {url}")
-        ok = bool(found)
+            print(f"  {views:>8}  {url}")
     except Exception as e:
         ok = False
-        print(f"GA4:            FAILED: {e}")
+        print(f"  GA4: FAILED: {e}")
     try:
-        print(f"Search Console: ok, {gsc_property(session, site)}")
+        session = google("gsc", interactive=True)
+        print(f"Search Console signs in with {who(session)}")
+        print(f"  Search Console: ok, {gsc_property(session, site)}")
     except Exception as e:
         ok = False
-        print(f"Search Console: FAILED: {e}")
+        print(f"  Search Console: FAILED: {e}")
     sys.exit(0 if ok else 1)
 
 
@@ -625,20 +635,14 @@ def main():
     if args.check:
         return check(args, prop, site)
 
-    status, views, args.session = {}, {}, None
+    status, views = {}, {}
     previous = pages = read_pages(site)
-    try:
-        args.session = google()
-    except Exception as e:
-        status["google sign-in"] = f"FAILED: {e}"
     if not args.same_pages:
         print(f"\n== Top {args.pages} pages from GA4, {args.start} to {args.end}")
         try:
-            if not args.session:
-                raise RuntimeError("no Google sign-in")
             if not prop:
                 raise RuntimeError("no property ID, run --check --ga-property <number>")
-            pages, views = top_pages(args.session, prop, site, args.start, args.end, args.pages)
+            pages, views = top_pages(google("ga4"), prop, site, args.start, args.end, args.pages)
             PAGES.write_text("\n".join(pages) + "\n", encoding="utf-8")
             status["ga4 pages"] = "ok"
         except Exception as e:
@@ -668,8 +672,6 @@ def main():
         if FUN:
             print(f"    {STAGES[name]}...", flush=True)
         try:
-            if name == "gsc" and not args.session:
-                raise RuntimeError("no Google sign-in")
             jobs[name](out, site, pages, args, row, detail)
             status[name] = "ok"
         except Exception as e:  # one broken tool must not stop the others
