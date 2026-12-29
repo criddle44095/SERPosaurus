@@ -1,0 +1,13 @@
+# Credentials: never commit
+google-key.json
+*.pem
+*.key
+
+# Local settings, site data and results
+settings.json
+pages.txt
+history.csv
+reports/
+tools/
+
+__pycache__/
