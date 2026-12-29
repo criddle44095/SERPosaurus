@@ -9,6 +9,7 @@ the wider site with SiteOne Crawler.
                                                 save your site, test Google access
   py serposaurus.py                             run everything
   py serposaurus.py --same-pages                reuse the last page list
+  py serposaurus.py --include-events            let dated event pages into the top pages
   py serposaurus.py --only gsc pa11y            run selected tools
   py serposaurus.py --verbose                   show raw tool output
   py serposaurus.py --no-dino                   no fun allowed
@@ -60,10 +61,14 @@ FIELDS = ["date", "site", "pages", "pages_changed", "google_from", "google_to",
           "mobile_score", "mobile_performance", "mobile_accessibility", "mobile_seo",
           "desktop_score", "desktop_performance", "desktop_accessibility", "desktop_seo",
           "geo_score", "wcag_errors", "pages_not_tested"]
-PAGE_FIELDS = ["page", "ga_views", "search_clicks", "search_impressions", "search_ctr",
+PAGE_FIELDS = ["page", "event_date", "ga_views", "search_clicks", "search_impressions", "search_ctr",
                "search_position", "mobile_score", "mobile_performance", "mobile_seo",
                "desktop_score", "desktop_performance", "desktop_seo", "geo_score",
                "wcag_errors"]
+EVENT_FIELDS = ["event", "date", "status", "dates_seen", "ga_views", "search_clicks",
+                "search_impressions", "page"]
+# A date under a calendar or events section. Dated blog posts must not match.
+EVENT_PATH = re.compile(r"/(?:calendar|events?)/(?:.*/)?(\d{4})/(\d{1,2})(?:/(\d{1,2}))?(?=/|$)", re.I)
 ALL = ["gsc", "unlighthouse", "siteone", "geo", "pa11y"]
 
 
@@ -341,6 +346,28 @@ def ga_pages(session, prop, site, start, end):
     return [(address[k], v) for k, v in sorted(views.items(), key=lambda kv: -kv[1])]
 
 
+def event_date(url):
+    """Date of a time-bound event page ("2026-12-18", or "2026-12" for a month page), or ""."""
+    m = EVENT_PATH.search(urlsplit(url).path)
+    return "-".join(part.zfill(2) for part in m.groups() if part) if m else ""
+
+
+def event_rows(found, today):
+    """Describe the single-day event pages in a list of (address, views)."""
+    rows = {}
+    for url, views in found:
+        when = event_date(url)
+        name = page_key(url).rsplit("/", 1)[-1]
+        if len(when) == 10 and not name.isdigit():
+            rows[page_key(url)] = {
+                "event": name.replace("-", " "), "date": when, "ga_views": views, "page": url,
+                "status": "past" if when < today else "today" if when == today else "upcoming"}
+    names = [r["event"] for r in rows.values()]
+    for r in rows.values():
+        r["dates_seen"] = names.count(r["event"])
+    return rows
+
+
 def live_address(url):
     """Where a page really lives, or None if it is gone. Unclear answers keep the page."""
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (SERPosaurus)"})
@@ -353,21 +380,25 @@ def live_address(url):
         return url
 
 
-def top_pages(session, prop, site, start, end, limit):
+def top_pages(found, site, limit, include_events):
     """Top GA4 pages that still exist, following redirects within the site."""
     chosen, views, dropped = {}, {}, []
-    for url, count in ga_pages(session, prop, site, start, end):
+    for url, count in found:
         if len(chosen) == limit:
             break
+        if event_date(url) and not include_events:
+            continue
         final = live_address(url)
         if not final or urlsplit(final).netloc != urlsplit(site).netloc:
             dropped.append(url)
             continue
         final = final.split("#")[0].split("?")[0]
+        if event_date(final) and not include_events:
+            continue
         chosen.setdefault(page_key(final), final)
         views[page_key(final)] = views.get(page_key(final), 0) + count
     if not chosen:
-        raise RuntimeError(f"GA4 has no page views for {urlsplit(site).netloc}; "
+        raise RuntimeError(f"GA4 has no usable pages for {urlsplit(site).netloc}; "
                            "check the property ID and --site")
     if dropped:
         print("    Skipped (missing, or redirects to another site): " + ", ".join(dropped))
@@ -436,8 +467,8 @@ def run_gsc(out, site, pages, args, row, detail):
     # Already ranking just below the top spots: small improvements pay off most here.
     near = [r for r in get("page", "query") if 4 <= r["position"] <= 20 and r["impressions"] >= 50]
     near.sort(key=lambda r: -r["impressions"])
-    save_csv(out / "search-opportunities.csv", ["page", "query"] + head,
-             [r["keys"] + nums(r) for r in near])
+    save_csv(out / "search-opportunities.csv", ["page", "query"] + head + ["event_date"],
+             [r["keys"] + nums(r) + [event_date(r["keys"][0])] for r in near])
 
     sums = {}
     for r in by_page:
@@ -445,7 +476,7 @@ def run_gsc(out, site, pages, args, row, detail):
         t[0] += r["clicks"]
         t[1] += r["impressions"]
         t[2] += r["position"] * r["impressions"]
-    for key, d in detail.items():
+    for key, d in list(detail.items()) + list(args.events.items()):
         clicks, shown, weighted = sums.get(key, (0, 0, 0))
         d["search_clicks"], d["search_impressions"] = int(clicks), int(shown)
         if shown:
@@ -596,6 +627,8 @@ def main():
     p.add_argument("--only", nargs="+", choices=ALL, default=ALL)
     p.add_argument("--pages", type=int, default=25, help="how many top GA4 pages to audit")
     p.add_argument("--same-pages", action="store_true", help="reuse pages.txt, skip GA4")
+    p.add_argument("--include-events", action="store_true",
+                   help="allow dated event pages in the top pages")
     p.add_argument("--days", type=int, default=28, help="days of Google data")
     p.add_argument("--samples", type=int, default=3, help="Lighthouse runs per page")
     p.add_argument("--rate", type=int, default=3, help="SiteOne requests per second")
@@ -635,14 +668,16 @@ def main():
     if args.check:
         return check(args, prop, site)
 
-    status, views = {}, {}
+    status, views, args.events = {}, {}, {}
     previous = pages = read_pages(site)
     if not args.same_pages:
         print(f"\n== Top {args.pages} pages from GA4, {args.start} to {args.end}")
         try:
             if not prop:
                 raise RuntimeError("no property ID, run --check --ga-property <number>")
-            pages, views = top_pages(google("ga4"), prop, site, args.start, args.end, args.pages)
+            found = ga_pages(google("ga4"), prop, site, args.start, args.end)
+            args.events = event_rows(found, str(date.today()))
+            pages, views = top_pages(found, site, args.pages, args.include_events)
             PAGES.write_text("\n".join(pages) + "\n", encoding="utf-8")
             status["ga4 pages"] = "ok"
         except Exception as e:
@@ -660,10 +695,16 @@ def main():
     row = {"date": started.strftime("%Y-%m-%d %H:%M"), "site": site, "pages": len(pages),
            "pages_changed": len(now - before) if before else "",
            "google_from": args.start, "google_to": args.end}
-    detail = {page_key(u): {"page": u, "ga_views": views.get(page_key(u), "")} for u in pages}
+    detail = {page_key(u): {"page": u, "event_date": event_date(u), "ga_views": views.get(page_key(u), "")} for u in pages}
     if before and now != before:
         print("    New this time: " + (", ".join(sorted(now - before)) or "none"))
         print("    Dropped out:   " + (", ".join(sorted(before - now)) or "none"))
+
+    if args.events:
+        kept = "included in" if args.include_events else "kept out of"
+        print(f"    {len(args.events)} time-bound event pages {kept} the top pages. Most viewed:")
+        for e in list(args.events.values())[:5]:
+            print(f"    {e['ga_views']:>8}  {e['date']}  {e['status']:8}  {e['event']}")
 
     jobs = {"gsc": run_gsc, "unlighthouse": run_unlighthouse, "siteone": run_siteone,
             "geo": run_geo, "pa11y": run_pa11y}
@@ -679,6 +720,9 @@ def main():
 
     save_csv(out / "scorecard.csv", PAGE_FIELDS,
              [[d.get(k, "") for k in PAGE_FIELDS] for d in detail.values()])
+    if args.events:
+        save_csv(out / "events.csv", EVENT_FIELDS,
+                 [[e.get(k, "") for k in EVENT_FIELDS] for e in args.events.values()])
     add_history(row)
 
     print("\n== Summary")
