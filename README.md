@@ -73,7 +73,7 @@ Each run gets a dated folder in `reports/`:
 - `scorecard.csv`: one row per page, all metrics side by side
   (`search_counted_at` appears when Google files a page's searches under another address)
 - `search-opportunities.csv`: queries ranking 4th to 20th, often the easiest wins
-- `events.csv`: time-bound event pages, with date, past or upcoming, views and searches
+- `events.csv`: dated event and exhibit pages, with status, views and searches
 - `search-queries.csv` and `search-pages.csv`: Search Console data
 - `pa11y-issues.csv`: each WCAG error with its page and element
 - Full reports from each tool, plus `log.txt`
@@ -82,8 +82,21 @@ An event is a page with a date under a `calendar`, `event` or `events` section, 
 `/calendar/2026/12/18/solstice`. Dated blog posts are not treated as events. The
 `event_date` column in `search-opportunities.csv` marks events there too.
 
+Dated exhibits, such as `/exhibits/2026/11/19/photo-ark`, are flagged but stay in the top 25,
+because they run for months. Their date is the opening day.
+
+If two addresses share one canonical page, they count as one page.
+
 `history.csv` gains one row per run. Averages can shift when the top pages change, so use
 `--same-pages` for strict comparisons. SiteOne's score appears only in its own report.
+
+## Your analytics stay clean
+
+Speed tests load your analytics and ad tags, because tags affect speed, but block the
+requests that report visits and conversions. Accessibility tests skip the tags entirely.
+After each run, SERPosaurus checks its speed reports and warns you if a known tracking
+request got through. Tags it doesn't know about aren't covered. To allow everything, add
+`--live-tracking`.
 
 Only audit websites you are authorized to test. The crawl is limited to 3 requests per
 second by default; a firewall may still challenge it.

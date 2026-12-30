@@ -76,10 +76,24 @@ PAGE_FIELDS = ["page", "event_date", "ga_views", "search_clicks", "search_impres
                "mobile_performance", "mobile_seo",
                "desktop_score", "desktop_performance", "desktop_seo", "geo_score",
                "wcag_errors"]
-EVENT_FIELDS = ["event", "date", "status", "dates_seen", "ga_views", "search_clicks",
+EVENT_FIELDS = ["event", "type", "date", "status", "dates_seen", "ga_views", "search_clicks",
                 "search_impressions", "page"]
-# A date under a calendar or events section. Dated blog posts must not match.
-EVENT_PATH = re.compile(r"/(?:calendar|events?)/(?:.*/)?(\d{4})/(\d{1,2})(?:/(\d{1,2}))?(?=/|$)", re.I)
+# A date under a calendar, events or exhibits section. Dated blog posts must not match.
+DATED_PATH = re.compile(r"/(calendar|events?|(?:[\w-]+-)?exhibit(?:ion)?s?)/(?:.*/)?"
+                        r"(\d{4})/(\d{1,2})(?:/(\d{1,2})(?:/([^/]+))?)?(/.*)?$", re.I)
+# Requests that report a visit or a conversion. Speed tests still load the tags' own code,
+# so scores stay realistic, but tests must not add to anyone's ad or visitor numbers.
+TRACKING = ["*google-analytics.com/*collect*", "*analytics.google.com/*",
+            "*googletagmanager.com/*collect*", "*doubleclick.net/*", "*googleadservices.com/*",
+            "*google.com/pagead/*", "*google.com/ccm/*", "*google.com/rmkt/*",
+            "*google.com/ads/*", "*google.com/measurement/*", "*facebook.com/tr*",
+            "*analytics.tiktok.com/api/*", "*tiktokw.us/*", "*clarity.ms/collect*",
+            "*c.clarity.ms/*", "*.run.app/events*", "*/cdn-cgi/rum*"]
+# Accessibility results do not depend on tags, so those tests skip the tag hosts entirely.
+TAG_HOSTS = ["*.googletagmanager.com", "*.google-analytics.com", "analytics.google.com",
+             "*.analytics.google.com", "*.doubleclick.net", "*.googleadservices.com",
+             "connect.facebook.net", "*.facebook.com", "*.tiktok.com", "*.tiktokw.us",
+             "*.clarity.ms", "*.cloudflareinsights.com", "*.run.app"]
 ALL = ["gsc", "unlighthouse", "siteone", "geo", "pa11y"]
 
 
@@ -370,22 +384,47 @@ def canonical(url):
     return None
 
 
+def dated(url):
+    """(type, date, name) for a time-bound page, else None.
+
+    An exhibit's date is its opening day; an event's is the day it happens. The name is
+    empty for month pages and for pages underneath an event, such as its FAQ.
+    """
+    m = DATED_PATH.search(urlsplit(url).path.rstrip("/"))
+    if not m:
+        return None
+    section, year, month, day, name, deeper = m.groups()
+    when = "-".join(p.zfill(2) for p in (year, month, day) if p)
+    kind = "exhibit" if "exhibit" in section.lower() else "event"
+    return kind, when, "" if deeper or not name else name
+
+
 def event_date(url):
-    """Date of a time-bound event page ("2026-12-18", or "2026-12" for a month page), or ""."""
-    m = EVENT_PATH.search(urlsplit(url).path)
-    return "-".join(part.zfill(2) for part in m.groups() if part) if m else ""
+    found = dated(url)
+    return found[1] if found else ""
+
+
+def is_event(url):
+    """Single-day events are kept out of the top pages. Exhibits run for months, so they stay."""
+    found = dated(url)
+    return bool(found) and found[0] == "event"
 
 
 def event_rows(found, today):
-    """Describe the single-day event pages in a list of (address, views)."""
+    """Describe the event and exhibit pages in a list of (address, views)."""
     rows = {}
     for url, views in found:
-        when = event_date(url)
-        name = page_key(url).rsplit("/", 1)[-1]
-        if len(when) == 10 and not name.isdigit():
-            rows[page_key(url)] = {
-                "event": name.replace("-", " "), "date": when, "ga_views": views, "page": url,
-                "status": "past" if when < today else "today" if when == today else "upcoming"}
+        kind, when, name = dated(url) or ("", "", "")
+        if not name:
+            continue
+        if when > today:
+            status = "upcoming"
+        elif kind == "exhibit":
+            status = "opened"  # the address does not say when it closes
+        else:
+            status = "today" if when == today else "past"
+        rows[page_key(url)] = {"event": name.replace("-", " "), "type": kind, "date": when,
+                               "ga_views": views, "page": url, "status": status}
     names = [r["event"] for r in rows.values()]
     for r in rows.values():
         r["dates_seen"] = names.count(r["event"])
@@ -410,14 +449,21 @@ def top_pages(found, site, limit, include_events):
     for url, count in found:
         if len(chosen) == limit:
             break
-        if event_date(url) and not include_events:
+        if is_event(url) and not include_events:
             continue
         final = live_address(url)
         if not final or urlsplit(final).netloc != urlsplit(site).netloc:
             dropped.append(url)
             continue
         final = final.split("#")[0].split("?")[0]
-        if event_date(final) and not include_events:
+        # Two addresses for one page would fill two places and count its searches twice.
+        main_address = canonical(final)
+        if (main_address and page_key(main_address) != page_key(final)
+                and urlsplit(main_address).netloc == urlsplit(site).netloc
+                and live_address(main_address) == main_address):
+            print(f"    {final} counts as {main_address}")
+            final = main_address
+        if is_event(final) and not include_events:
             continue
         chosen.setdefault(page_key(final), final)
         views[page_key(final)] = views.get(page_key(final), 0) + count
@@ -517,6 +563,25 @@ def run_gsc(out, site, pages, args, row, detail):
           f"{len(near)} opportunities")
 
 
+def tracking_sent(folder):
+    """Hosts that still received tracking requests during the speed tests, with counts."""
+    patterns = [re.compile(re.escape(p).replace(r"\*", ".*")) for p in TRACKING]
+    sent, checked = {}, 0
+    for report in folder.rglob("lighthouse.html"):
+        text = report.read_text(encoding="utf-8", errors="replace")
+        start = text.find("__LIGHTHOUSE_JSON__ = ")
+        if start < 0:
+            continue
+        data = json.JSONDecoder().raw_decode(text[start + 22:])[0]
+        requests = data["audits"].get("network-requests", {}).get("details", {}).get("items", [])
+        checked += bool(requests)
+        for r in requests:
+            if r.get("statusCode", -1) > 0 and any(p.fullmatch(r["url"]) for p in patterns):
+                host = urlsplit(r["url"]).netloc
+                sent[host] = sent.get(host, 0) + 1
+    return sent, checked
+
+
 def run_unlighthouse(out, site, pages, args, row, detail):
     script = TOOLS / "node_modules/unlighthouse/bin/unlighthouse-ci.mjs"
     paths = ",".join(urlsplit(p).path or "/" for p in pages)
@@ -524,7 +589,8 @@ def run_unlighthouse(out, site, pages, args, row, detail):
         folder = f"unlighthouse-{device}"
         config = out / f"{folder}.config.mjs"
         config.write_text("export default " + json.dumps({"lighthouseOptions": {
-            "throttlingMethod": "simulate", "throttling": THROTTLING[device]}}, indent=2) + "\n",
+            "throttlingMethod": "simulate", "throttling": THROTTLING[device],
+            "blockedUrlPatterns": [] if args.live_tracking else TRACKING}}, indent=2) + "\n",
             encoding="utf-8")
         code = run([need("node"), script, "--site", site, f"--{device}", "--urls", paths,
                     "--config-file", config.name, "--samples", args.samples, "--no-cache", "--reporter",
@@ -544,6 +610,15 @@ def run_unlighthouse(out, site, pages, args, row, detail):
             d = detail.get(page_key(r["URL"]), {})
             d.update({f"{device}_score": r["Score"], f"{device}_performance": r["Performance"],
                       f"{device}_seo": r["SEO"]})
+        if not args.live_tracking:
+            sent, checked = tracking_sent(out / folder)
+            if sent:
+                print(f"    WARNING: {device} tests still sent tracking requests to "
+                      + ", ".join(f"{h} ({n})" for h, n in sent.items()))
+            elif checked:
+                print(f"    {device}: no known tracking requests sent, {checked} reports checked")
+            else:
+                print(f"    {device}: could not confirm that tracking was blocked")
 
 
 def run_siteone(out, site, pages, args, row, detail):
@@ -576,7 +651,10 @@ def run_geo(out, site, pages, args, row, detail):
 
 
 def run_pa11y(out, site, pages, args, row, detail):
-    launch = {"args": args.chrome_arg}
+    launch = {"args": list(args.chrome_arg)}
+    if not args.live_tracking:
+        launch["args"].append("--host-resolver-rules="
+                              + ",".join(f"MAP {h} ~NOTFOUND" for h in TAG_HOSTS))
     if chrome():
         launch["executablePath"] = chrome()
     config = out / "pa11y-config.json"
@@ -664,6 +742,8 @@ def main():
     p.add_argument("--same-pages", action="store_true", help="reuse pages.txt, skip GA4")
     p.add_argument("--include-events", action="store_true",
                    help="allow dated event pages in the top pages")
+    p.add_argument("--live-tracking", action="store_true",
+                   help="let tests send real analytics and ad requests")
     p.add_argument("--days", type=int, default=28, help="days of Google data")
     p.add_argument("--samples", type=int, default=3, help="Lighthouse runs per page")
     p.add_argument("--rate", type=int, default=3, help="SiteOne requests per second")
@@ -737,9 +817,9 @@ def main():
 
     if args.events:
         kept = "included in" if args.include_events else "kept out of"
-        print(f"    {len(args.events)} time-bound event pages {kept} the top pages. Most viewed:")
+        print(f"    {len(args.events)} event and exhibit pages found; events are {kept} the top pages. Most viewed:")
         for e in list(args.events.values())[:5]:
-            print(f"    {e['ga_views']:>8}  {e['date']}  {e['status']:8}  {e['event']}")
+            print(f"    {e['ga_views']:>8}  {e['date']}  {e['status']:8}  {e['type']:7}  {e['event']}")
 
     jobs = {"gsc": run_gsc, "unlighthouse": run_unlighthouse, "siteone": run_siteone,
             "geo": run_geo, "pa11y": run_pa11y}
